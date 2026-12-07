@@ -565,13 +565,13 @@ async function loadData() {
   if (who !== session?.id) return;   // logged in or out while loading
   listings = places.map(toListing);
   bookings = res.map(b => ({ id: b.id, ref: b.ref, listingId: b.listing_id, listingName: b.listings?.name, roomName: b.room_name,
-    tenantId: b.tenant_id, tenantName: b.tenant_name, landlordId: b.landlord_id, amount: b.amount, methodName: methodName(b.method),
+    tenantId: b.tenant_id, tenantName: b.tenant_name, landlordId: b.landlord_id, amount: b.amount, deposit: b.deposit, serviceFee: b.service_fee, commission: b.commission, methodName: methodName(b.method),
     moveIn: b.move_in, phone: b.phone, status: b.status, createdAt: Date.parse(b.created_at) }));
   inquiries = inq.map(q => ({ id: q.id, listingId: q.listing_id, listingName: q.listings?.name, name: q.name, reach: q.reach,
     date: q.view_date, msg: q.message, status: q.status, createdAt: Date.parse(q.created_at) }));
   tenancies = ten.map(t => ({ id: t.id, listingId: t.listing_id, listingName: t.listings?.name, roomName: t.room_name,
     landlordId: t.landlord_id, tenantId: t.tenant_id, tenantName: t.tenant_name, phone: t.phone, rent: t.rent, dueDay: t.due_day,
-    startMonth: t.start_month.slice(0, 7), status: t.status,
+    startMonth: t.start_month.slice(0, 7), status: t.status, depositPaid: t.deposit_paid,
     payments: (t.payments || []).map(p => ({ month: p.month.slice(0, 7), paidAt: p.paid_at && Date.parse(p.paid_at), amount: p.amount })) }));
   claims = clm;
 }
@@ -954,6 +954,14 @@ const METHODS = [
   { id: 'card', name: 'Credit / debit card', note: 'Card details go on the secure checkout page' },
   { id: 'bank', name: 'Bank transfer (InstaPay)', note: 'Get a reference and send from your bank app' }
 ];
+// Booking fees. The database (reserve_room) charges these; keep both in step.
+const DEPOSIT = 500, SERVICE_FEE = 49, COMMISSION_RATE = 0.05;
+function feesFor(price) {
+  const deposit = Math.min(DEPOSIT, price), commission = Math.round(deposit * COMMISSION_RATE);
+  return { deposit, total: deposit + SERVICE_FEE, commission, landlordNet: deposit - commission, balance: price - deposit };
+}
+/** What is still owed for one month: the deposit counts toward the first. */
+const dueFor = (t, month) => t.rent - (month === t.startMonth ? t.depositPaid : 0);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ownerOf = l => l.ownerId || null;
 const isOwner = l => !!session && session.role === 'landlord' && ownerOf(l) === session.id;
@@ -1055,7 +1063,7 @@ const opts = (list, cur) => '<option value="">Not set</option>' + list.map(o => 
 
 function actionHTML(l) {
   if (isOwner(l)) return `
-    <p class="hint">You manage this listing. Update rooms with − / + and tap Edit to set rate and rules.</p>
+    <p class="hint">You manage this listing. Update rooms with − / + and tap Edit to set rate and rules. Nook keeps ${COMMISSION_RATE * 100}% of the reservation deposit on each booking you accept.</p>
     <details class="manage"><summary>Edit listing details</summary>
       <form id="manageForm" class="form-grid" data-id="${l.id}">
         <div class="full">${roomEditorHTML((l.rooms || []).length ? l.rooms : legacyRoom(l))}</div>
@@ -1077,8 +1085,8 @@ function actionHTML(l) {
   if (session?.role === 'landlord') return claim;
   return (issue
     ? `<p class="hint reserve-note">${esc(issue)}</p>`
-    : `<button type="button" class="btn btn-primary btn-block" data-reserve="${l.id}">Reserve &amp; pay ${peso(l.monthlyRate)} online</button>
-       <p class="hint center">Reservation = one month's rent paid in advance. Demo checkout: no real money moves.</p>`) + claim;
+    : `<button type="button" class="btn btn-primary btn-block" data-reserve="${l.id}">Reserve for ${peso(feesFor(l.monthlyRate).total)}</button>
+       <p class="hint center">${peso(feesFor(l.monthlyRate).deposit)} deposit toward your first month + ${peso(SERVICE_FEE)} Nook fee. Demo checkout: no real money moves.</p>`) + claim;
 }
 
 /* ----- Room types ----- */
@@ -1105,7 +1113,9 @@ function parseRooms(fd) {
 function roomsHTML(l) {
   const rooms = l.rooms || [];
   if (!rooms.length) return '';
-  return `<h4>Room types</h4><ul class="rooms">${rooms.map((r, i) => {
+  const feeNote = !isOwner(l) && session?.role !== 'landlord' && rooms.some(r => !reserveIssue(l, r))
+    ? `<p class="hint">Reserving costs a ${peso(DEPOSIT)} deposit toward your first month + a ${peso(SERVICE_FEE)} Nook fee.</p>` : '';
+  return `<h4>Room types</h4>${feeNote}<ul class="rooms">${rooms.map((r, i) => {
     const st = { availableSlots: r.slots }, can = !reserveIssue(l, r);
     return `<li class="room"><div class="room-info"><b>${esc(r.name)}</b>
       <div class="tags"><span class="tag">${esc(r.bath)}</span>${r.sink ? '<span class="tag">With sink</span>' : '<span class="tag">No sink</span>'}</div>
@@ -1136,7 +1146,7 @@ function renderPay(step = 'form', bk) {
       <p class="sub">Your payment to ${esc(l.landlordName || 'the landlord')} went through (demo).</p>
       <dl class="receipt">
         <div><dt>Reference</dt><dd>${esc(bk.ref)}</dd></div><div><dt>Property</dt><dd>${esc(l.name)}</dd></div>
-        <div><dt>Amount</dt><dd>${peso(bk.amount)}</dd></div><div><dt>Method</dt><dd>${esc(bk.methodName)}</dd></div>${bk.roomName ? `<div><dt>Room</dt><dd>${esc(bk.roomName)}</dd></div>` : ''}
+        <div><dt>Amount paid</dt><dd>${peso(bk.amount)}</dd></div>${bk.balance ? `<div><dt>Cash on move-in</dt><dd>${peso(bk.balance)}</dd></div>` : ''}<div><dt>Method</dt><dd>${esc(bk.methodName)}</dd></div>${bk.roomName ? `<div><dt>Room</dt><dd>${esc(bk.roomName)}</dd></div>` : ''}
         <div><dt>${bk.kind === 'rent' ? 'For month' : 'Move-in'}</dt><dd>${esc(bk.moveIn)}</dd></div>
       </dl>
       <p class="sub">${bk.kind === 'rent' ? 'Your landlord can see this payment on their dashboard.' : `Next: contact ${esc(l.landlordName || 'the landlord')}${l.contactNumber ? ' at ' + esc(l.contactNumber) : ''} to confirm your move-in.`}</p>
@@ -1145,6 +1155,7 @@ function renderPay(step = 'form', bk) {
   }
   const ten = payState.tenancy ? tenancies.find(x => x.id === payState.tenancy) : null, tst = ten && tenantStatus(ten), tmonth = ten && (tst.overdue[0] || tst.next)?.m;
   const room = payState.room != null ? l.rooms[payState.room] : null, price = ten ? ten.rent : room ? room.price : l.monthlyRate;
+  const fee = feesFor(price), payNow = ten ? dueFor(ten, tmonth) : fee.total;
   const m = METHODS.find(x => x.id === payState.method), minDate = today();
   box.innerHTML = `
     <h2 id="payTitle">${ten ? 'Pay rent' : 'Reserve &amp; pay'}</h2>
@@ -1153,19 +1164,30 @@ function renderPay(step = 'form', bk) {
       <div><dt>Property</dt><dd>${esc(l.name)}</dd></div>
       ${room ? `<div><dt>Room</dt><dd>${esc(room.name)} · ${esc(room.bath)}${room.sink ? ' · sink' : ''}</dd></div>` : ''}
       <div><dt>Monthly rent</dt><dd>${peso(price)}</dd></div>
-      <div><dt>${ten ? 'Due now · ' + monthLabel(tmonth) : 'Due now (1 month advance)'}</dt><dd><strong>${peso(price)}</strong></dd></div>
+      ${ten ? '' : `<div><dt>Reservation deposit</dt><dd>${peso(fee.deposit)}</dd></div>
+      <div><dt>Nook reservation fee</dt><dd>${peso(SERVICE_FEE)}</dd></div>`}
+      <div><dt>${ten ? 'Due now · ' + monthLabel(tmonth) : 'Pay now'}</dt><dd><strong>${peso(payNow)}</strong></dd></div>
+      ${ten ? '' : `<div><dt>Cash to landlord on move-in</dt><dd>${peso(fee.balance)}</dd></div>`}
     </dl>
+    ${ten ? '' : '<p class="hint">If the landlord declines, you get the full amount back.</p>'}
     <form id="payForm" class="stack">
       ${ten ? '' : `<label>Planned move-in date<input name="movein" type="date" min="${minDate}" required value="${esc(payState.moveIn)}"></label>`}
       <fieldset class="methods"><legend>Payment method</legend>
         ${METHODS.map(x => `<label class="method${x.id === m.id ? ' on' : ''}"><input type="radio" name="method" value="${x.id}"${x.id === m.id ? ' checked' : ''}><span><b>${x.name}</b><small>${x.note}</small></span></label>`).join('')}
       </fieldset>
       ${m.phone ? `<label>${m.name} mobile number<input name="phone" type="tel" inputmode="numeric" pattern="09[0-9]{9}" title="11 digits starting with 09" placeholder="09123456789" required value="${esc(payState.phone)}"></label>` : ''}
-      <button class="btn btn-primary btn-block" type="submit">Pay ${peso(price)}</button>
+      <button class="btn btn-primary btn-block" type="submit">Pay ${peso(payNow)}</button>
     </form>`;
 }
 
 /* ----- Account / dashboard ----- */
+/** Tenant's summary of what a reservation cost. */
+function bookingMoney(b) {
+  if (!b.deposit) return peso(b.amount);            // made before booking fees
+  const paid = peso(b.deposit + b.serviceFee);
+  if (b.status === 'declined') return `${paid} to be refunded`;
+  return `${paid} paid · ${peso(b.amount - b.deposit)} cash on move-in`;
+}
 function openAccount() { renderAccount(); closeModals(); openModal($('#accountModal')); }
 function renderAccount() {
   if (!session) return;
@@ -1182,10 +1204,10 @@ function renderAccount() {
   $('#accountBody').innerHTML = head + `
     ${mineT.length ? `<h4>My rent</h4><ul class="rows">${mineT.map(t => {
       const s = tenantStatus(t);
-      return `<li class="row"><div><b>${esc(t.listingName)}${t.roomName ? ' · ' + esc(t.roomName) : ''}</b><p class="sub">${peso(t.rent)}/mo · ${statusLabel(s)}</p></div><button type="button" class="btn btn-primary" data-act="payrent" data-id="${t.id}">Pay rent</button></li>`;
+      return `<li class="row"><div><b>${esc(t.listingName)}${t.roomName ? ' · ' + esc(t.roomName) : ''}</b><p class="sub">${peso(t.rent)}/mo · ${statusLabel(s)}${t.depositPaid && !t.payments.some(p => p.month === t.startMonth) ? ` · first month ${peso(dueFor(t, t.startMonth))} after deposit` : ''}</p></div><button type="button" class="btn btn-primary" data-act="payrent" data-id="${t.id}">Pay rent</button></li>`;
     }).join('')}</ul>` : ''}
     <h4>My reservations</h4>
-    ${mineB.length ? `<ul class="rows">${mineB.map(b => { const [lbl, cls] = status[b.status || 'pending']; return `<li class="row"><div><b>${esc(b.listingName)}</b><p class="sub">${b.roomName ? esc(b.roomName) + ' · ' : ''}${peso(b.amount)} · ${esc(b.methodName)} · ${esc(b.ref)}</p></div><span class="badge ${cls}">${lbl}</span></li>`; }).join('')}</ul>` : '<p class="sub">You have not reserved a room yet.</p>'}
+    ${mineB.length ? `<ul class="rows">${mineB.map(b => { const [lbl, cls] = status[b.status || 'pending']; return `<li class="row"><div><b>${esc(b.listingName)}</b><p class="sub">${b.roomName ? esc(b.roomName) + ' · ' : ''}${bookingMoney(b)} · ${esc(b.methodName)} · ${esc(b.ref)}</p></div><span class="badge ${cls}">${lbl}</span></li>`; }).join('')}</ul>` : '<p class="sub">You have not reserved a room yet.</p>'}
     <button type="button" class="btn btn-ghost btn-block" data-logout>Log out</button>`;
 }
 
@@ -1279,7 +1301,7 @@ async function submitPay(f) {
     renderPay('processing'); await sleep(1600);
     const ok = await attempt(async () => {
       const b = unwrap(await sb.rpc('reserve_room', { p_listing: l.id, p_room: room?.id ?? null, p_move_in: payState.moveIn, p_method: m.id, p_phone: payState.phone || null }));
-      receipt = { ref: b.ref, amount: b.amount, roomName: b.room_name, methodName: m.name, moveIn: b.move_in };
+      receipt = { ref: b.ref, amount: b.deposit + b.service_fee, balance: b.amount - b.deposit, roomName: b.room_name, methodName: m.name, moveIn: b.move_in };
     });
     if (!ok) { closeModals(); return sync(); }
   }
@@ -1347,7 +1369,7 @@ function tenantStatus(t) {
   }
   const days = next ? Math.round((next.due - today) / 864e5) : null;
   const late = overdue.length ? Math.round((today - overdue[0].due) / 864e5) : 0;
-  return { overdue, next, days, late, owed: overdue.length * t.rent, state: overdue.length ? 'overdue' : (days !== null && days <= 7 ? 'soon' : 'ok') };
+  return { overdue, next, days, late, owed: overdue.reduce((a, x) => a + dueFor(t, x.m), 0), state: overdue.length ? 'overdue' : (days !== null && days <= 7 ? 'soon' : 'ok') };
 }
 function statusLabel(s) {
   if (s.state === 'overdue') return `Overdue · ${s.overdue.length} month${s.overdue.length > 1 ? 's' : ''} · ${peso(s.owed)}`;
@@ -1384,9 +1406,10 @@ function renderOwner() {
   if (tab === 'requests') {
     const items = [...pendingB.map(b => ({ ts: b.createdAt, b })), ...openQ.map(q => ({ ts: q.createdAt, q }))].sort((x, y) => y.ts - x.ts);
     panel = items.length ? `<ul class="olist">${items.map(({ b, q }) => b ? `
-      <li class="oc"><div class="oc-main"><div class="oc-top"><b>${esc(b.tenantName)}</b><span class="badge ok">Reserved &amp; paid</span></div>
+      <li class="oc"><div class="oc-main"><div class="oc-top"><b>${esc(b.tenantName)}</b><span class="badge ok">${b.deposit ? 'Deposit paid' : 'Reserved &amp; paid'}</span></div>
         <p class="sub">${esc(b.listingName)}${b.roomName ? ' · ' + esc(b.roomName) : ''}</p>
-        <p class="sub">${peso(b.amount)} via ${esc(b.methodName)} · Ref ${esc(b.ref)} · Move-in ${esc(b.moveIn)}${b.phone ? ' · ' + esc(b.phone) : ''}</p></div>
+        <p class="sub">Rent ${peso(b.amount)}/mo · via ${esc(b.methodName)} · Ref ${esc(b.ref)} · Move-in ${esc(b.moveIn)}${b.phone ? ' · ' + esc(b.phone) : ''}</p>
+        ${b.deposit ? `<p class="sub">Deposit ${peso(b.deposit)} − Nook commission ${peso(b.commission)} = <b>you receive ${peso(b.deposit - b.commission)}</b>. Collect ${peso(b.amount - b.deposit)} cash on move-in.</p>` : ''}</div>
         <div class="oc-actions"><button type="button" class="btn btn-primary" data-act="accept" data-id="${b.id}">Accept</button><button type="button" class="btn btn-ghost" data-act="decline" data-id="${b.id}">Decline</button></div></li>` : `
       <li class="oc"><div class="oc-main"><div class="oc-top"><b>${esc(q.name)}</b><span class="badge ${q.status === 'new' ? 'few' : 'unk'}">${q.status === 'new' ? 'Wants to view' : 'Contacted'}</span></div>
         <p class="sub">${esc(q.listingName)} · ${shortDate(q.createdAt)}${q.date ? ' · wants to visit ' + esc(q.date) : ''}</p>
@@ -1464,7 +1487,9 @@ async function ownerAction(d) {
     const ok = await attempt(async () => unwrap(await sb.rpc('respond_reservation', { p_reservation: id, p_accept: A === 'accept' })));
     if (ok && A === 'accept') ownerState.tab = 'tenants';
     await sync();
-    if (ok) toast(A === 'accept' ? `${b.tenantName} is now a tenant. First month is paid.` : `Declined. Please refund ${peso(b.amount)} to ${b.tenantName} directly.`);
+    if (ok) toast(A === 'accept'
+      ? (b.deposit && b.deposit < b.amount ? `${b.tenantName} is now a tenant. Collect ${peso(b.amount - b.deposit)} on move-in, then mark the month paid.` : `${b.tenantName} is now a tenant. First month is paid.`)
+      : (b.deposit ? `Declined. ${b.tenantName} is due a ${peso(b.deposit + b.serviceFee)} refund.` : `Declined. Please refund ${peso(b.amount)} to ${b.tenantName} directly.`));
     return;
   }
   if (A === 'contacted' || A === 'dismiss') {
@@ -1477,13 +1502,13 @@ async function ownerAction(d) {
   if (A === 'markpaid') {
     const target = s.overdue[0] || s.next;
     if (!target) return;
-    const ok = await attempt(async () => unwrap(await sb.from('payments').insert({ tenancy_id: id, month: target.m + '-01', amount: t.rent, method: 'Marked by landlord' })));
+    const ok = await attempt(async () => unwrap(await sb.from('payments').insert({ tenancy_id: id, month: target.m + '-01', amount: Math.max(1, dueFor(t, target.m)), method: 'Marked by landlord' })));
     await sync();
     if (ok) toast(`${monthLabel(target.m)} marked paid for ${t.tenantName}.`);
   } else if (A === 'remind') {
     const text = s.state === 'overdue'
       ? `Hi ${t.tenantName}, a friendly reminder that your rent at ${t.listingName} is overdue (${s.overdue.length} month${s.overdue.length > 1 ? 's' : ''}, ${peso(s.owed)}). Please pay as soon as you can. Thank you!`
-      : `Hi ${t.tenantName}, a reminder that your rent of ${peso(t.rent)} at ${t.listingName} is due on ${shortDate(s.next.due)}. Thank you!`;
+      : `Hi ${t.tenantName}, a reminder that your rent of ${peso(dueFor(t, s.next.m))} at ${t.listingName} is due on ${shortDate(s.next.due)}. Thank you!`;
     (navigator.clipboard?.writeText(text) ?? Promise.reject()).then(() => toast('Reminder copied. Paste it into SMS or Messenger.')).catch(() => toast(text));
   } else if (A === 'endtenancy') {
     const ok = await attempt(async () => unwrap(await sb.from('tenancies').update({ status: 'ended' }).eq('id', id)));
